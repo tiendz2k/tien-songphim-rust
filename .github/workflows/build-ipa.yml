@@ -1,0 +1,22 @@
+name: Build IPA (unsigned)
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust iOS core
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo build --release -p songphim-core --target aarch64-apple-ios
+      - name: XcodeGen + build unsigned
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+          xcodebuild -project SongPhim.xcodeproj -scheme SongPhim -configuration Release \
+            -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/SongPhim.app Payload/
+          zip -r SongPhim-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with: {name: SongPhim-unsigned-ipa, path: ios/SongPhim-unsigned.ipa}

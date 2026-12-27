@@ -1,0 +1,5 @@
+Sóng Phim — personal Rust reimplementation inspired by Nuvio
+(NuvioMedia/NuvioMobile, https://github.com/NuvioMedia/NuvioMobile),
+licensed under GNU GPL v3.0. This project is likewise GPL-3.0; see LICENSE.
+No upstream branding is used in the user interface. No content sources or
+addons are bundled; users add their own manifest URLs.

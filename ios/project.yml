@@ -1,0 +1,17 @@
+name: SongPhim
+options: {bundleIdPrefix: com.tiendz2k}
+targets:
+  SongPhim:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [SongPhim]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tiendz2k.songphim
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UILaunchStoryboardName: ""
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
