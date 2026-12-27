@@ -34,9 +34,6 @@ struct Item: Identifiable, Codable, Hashable {
     init(id: String, type: String = "movie", name: String = "", poster: String? = nil) {
         self.id = id; self.type = type; self.name = name; self.poster = poster
     }
-    init(id: String, type: String = "movie", name: String = "", poster: String? = nil) {
-        self.id = id; self.type = type; self.name = name; self.poster = poster
-    }
     enum CodingKeys: String, CodingKey {
         case id, type, name, poster, background, releaseInfo, imdbRating, description, genres, runtime, videos
     }
