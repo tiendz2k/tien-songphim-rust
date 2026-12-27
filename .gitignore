@@ -1,0 +1,7 @@
+dist/
+target/
+ios/build/
+ios/Payload/
+ios/*.ipa
+ios/SongPhim.xcodeproj/
+ios/libs/*.a

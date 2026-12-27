@@ -5,10 +5,14 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Rust core tests (host)
+        run: cargo test -p songphim-core
       - name: Rust iOS core
         run: |
           rustup target add aarch64-apple-ios
           cargo build --release -p songphim-core --target aarch64-apple-ios
+          mkdir -p ios/libs
+          cp target/aarch64-apple-ios/release/libsongphim_core.a ios/libs/
       - name: XcodeGen + build unsigned
         run: |
           brew install xcodegen

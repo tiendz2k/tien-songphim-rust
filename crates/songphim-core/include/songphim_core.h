@@ -1,3 +1,4 @@
 #pragma once
-char *songphim_pick_subtitle(const char *json);
+// op + JSON vao, JSON ra ({"ok":...} hoac {"error":...}); free bang songphim_free.
+char *songphim_call(const char *op, const char *json);
 void songphim_free(char *p);

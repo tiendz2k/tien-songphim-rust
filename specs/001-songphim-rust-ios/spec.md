@@ -17,3 +17,15 @@ Lõi Rust (thư viện, tiến trình xem, chọn phụ đề, giao thức addon
 cargo test lõi: parse manifest, dựng URL addon, chọn phụ đề, resume/continue-watching, thư viện.
 ## Ngoài phạm vi
 Đồng bộ đám mây, tài khoản, nguồn nội dung, DRM, tải offline ở bản đầu.
+
+## Cập nhật 28/12/2026 (Tiến chốt)
+- Phần nào làm được bằng Rust thì làm bằng Rust; còn lại theo cơ chế/tính năng
+  của mã nguồn Nuvio. Cá nhân hoá chỉ ở giao diện và không cần thay đổi nhiều:
+  giữ bố cục thư viện quen thuộc, sóng gradient, tiếng Việt, lời chào, icon,
+  tên Sóng Phim. Ưu tiên tính năng/phát phim hơn thiết kế lại.
+- Rust: dựng URL + parse manifest/catalog/meta/stream/subtitles, xếp hạng
+  nguồn phát, chọn/parse phụ đề SRT-VTT, thư viện/yêu thích/xem tiếp/cài đặt,
+  tìm kiếm không dấu, tập tiếp theo, dịch phụ đề (dựng request Claude/Gemini,
+  parse response, cache). Swift: UI, HTTP URLSession, AVPlayer, Keychain.
+- Dịch phụ đề: bật/tắt, chọn Claude/Gemini, key của Tiến dán trong Cài đặt,
+  lưu Keychain trên máy, không vào IPA/repo/state.
