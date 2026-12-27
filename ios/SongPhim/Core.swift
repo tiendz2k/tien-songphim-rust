@@ -31,6 +31,9 @@ struct Item: Identifiable, Codable, Hashable {
     var releaseInfo: String?; var imdbRating: String?
     var description: String?; var genres: [String] = []
     var runtime: String?; var videos: [Episode] = []
+    init(id: String, type: String = "movie", name: String = "", poster: String? = nil) {
+        self.id = id; self.type = type; self.name = name; self.poster = poster
+    }
     enum CodingKeys: String, CodingKey {
         case id, type, name, poster, background, releaseInfo, imdbRating, description, genres, runtime, videos
     }
@@ -70,6 +73,11 @@ struct ProgressItem: Codable, Identifiable {
     var item_id: String; var kind: String = ""; var name: String = ""; var poster: String?
     var position_secs: Double; var duration_secs: Double; var updated_at: Int64
     var id: String { item_id }
+    /// id gốc của phim/series (bỏ hậu tố :mùa:tập) để mở lại chi tiết.
+    var baseID: String {
+        let parts = item_id.split(separator: ":")
+        return parts.count >= 3 ? String(parts[0]) : item_id
+    }
     var fraction: Double { duration_secs > 0 ? min(max(position_secs / duration_secs, 0), 1) : 0 }
 }
 struct ManifestInfo: Codable {
@@ -78,8 +86,23 @@ struct ManifestInfo: Codable {
 }
 struct CatalogDef: Codable, Hashable {
     var type: String; var id: String; var name: String?
+    var extra: [ExtraDef] = []
     var displayName: String { name ?? id }
+    var supportsSearch: Bool { extra.contains { $0.name == "search" } }
+    var hasRequiredExtra: Bool { extra.contains { $0.isRequired == true } }
+    init(id: String, type: String = "movie", name: String = "", poster: String? = nil) {
+        self.id = id; self.type = type; self.name = name; self.poster = poster
+    }
+    enum CodingKeys: String, CodingKey { case type, id, name, extra }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        type = try c.decode(String.self, forKey: .type)
+        id = try c.decode(String.self, forKey: .id)
+        name = try? c.decode(String.self, forKey: .name)
+        extra = (try? c.decode([ExtraDef].self, forKey: .extra)) ?? []
+    }
 }
+struct ExtraDef: Codable, Hashable { var name: String; var isRequired: Bool? }
 
 // Keychain: API key của Tiến, chỉ trên máy, không vào state/IPA.
 enum Keychain {
@@ -159,7 +182,7 @@ final class Store: ObservableObject {
 
     func fetchText(_ urlString: String) async -> String? {
         guard let url = URL(string: urlString) else { return nil }
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue("SongPhim/1.0", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true
@@ -184,7 +207,7 @@ final class Store: ObservableObject {
             guard let text = await fetchText(addon),
                   let manifest = Core.callDecoded("parse_manifest", ["json": text], as: ManifestInfo.self)
             else { continue }
-            for cat in manifest.catalogs.prefix(6) {
+            for cat in manifest.catalogs.filter({ !$0.hasRequiredExtra }).prefix(6) {
                 guard let url = coreURL("catalog_url", manifest: addon, type: cat.type, id: cat.id),
                       let body = await fetchText(url),
                       let items = Core.callDecoded("parse_catalog", ["json": body], as: [Item].self),
@@ -202,7 +225,7 @@ final class Store: ObservableObject {
             guard let text = await fetchText(addon),
                   let manifest = Core.callDecoded("parse_manifest", ["json": text], as: ManifestInfo.self)
             else { continue }
-            for cat in manifest.catalogs.prefix(4) {
+            for cat in manifest.catalogs.filter({ $0.supportsSearch }).prefix(4) {
                 guard let url = coreURL("catalog_url", manifest: addon, type: cat.type, id: cat.id, search: query),
                       let body = await fetchText(url),
                       let items = Core.callDecoded("parse_catalog", ["json": body], as: [Item].self)
@@ -215,22 +238,46 @@ final class Store: ObservableObject {
     }
 
     func detail(addon: String, item: Item) async -> Item {
-        guard let url = coreURL("meta_url", manifest: addon, type: item.type, id: item.id),
-              let body = await fetchText(url),
-              let meta = Core.callDecoded("parse_meta", ["json": body], as: Item.self)
-        else { return item }
-        return meta
+        // Thử addon gốc trước, không được thì các addon còn lại
+        // (mục yêu thích/tìm kiếm có thể không còn nhớ addon nguồn).
+        for candidate in [addon] + addons.filter({ $0 != addon }) where !candidate.isEmpty {
+            guard let url = coreURL("meta_url", manifest: candidate, type: item.type, id: item.id),
+                  let body = await fetchText(url),
+                  let meta = Core.callDecoded("parse_meta", ["json": body], as: Item.self)
+            else { continue }
+            return meta
+        }
+        return item
     }
     func streams(addon: String, type: String, id: String) async -> [StreamItem] {
-        guard let url = coreURL("stream_url", manifest: addon, type: type, id: id),
-              let body = await fetchText(url) else { return [] }
+        // Gộp nguồn từ MỌI addon như Nuvio, không chỉ addon đang mở.
+        var all: [StreamItem] = []
+        for candidate in addons where !candidate.isEmpty {
+            guard let url = coreURL("stream_url", manifest: candidate, type: type, id: id),
+                  let body = await fetchText(url) else { continue }
+            all.append(contentsOf: Core.callDecoded("parse_streams",
+                ["json": body, "quality": 0], as: [StreamItem].self) ?? [])
+        }
+        // Xếp hạng lại toàn bộ qua lõi Rust bằng cách bọc JSON giả lập.
         let quality = settings["preferred_quality"] as? Int ?? 1080
-        return Core.callDecoded("parse_streams", ["json": body, "quality": quality], as: [StreamItem].self) ?? []
+        let wrapped = ["streams": jsonObject(all)]
+        if let data = try? JSONSerialization.data(withJSONObject: wrapped),
+           let text = String(data: data, encoding: .utf8),
+           let ranked = Core.callDecoded("parse_streams",
+               ["json": text, "quality": quality], as: [StreamItem].self) {
+            return ranked
+        }
+        return all
     }
     func subtitles(addon: String, type: String, id: String) async -> [SubtitleItem] {
-        guard let url = coreURL("subtitles_url", manifest: addon, type: type, id: id),
-              let body = await fetchText(url) else { return [] }
-        return Core.callDecoded("parse_subtitles", ["json": body], as: [SubtitleItem].self) ?? []
+        var all: [SubtitleItem] = []
+        for candidate in addons where !candidate.isEmpty {
+            guard let url = coreURL("subtitles_url", manifest: candidate, type: type, id: id),
+                  let body = await fetchText(url) else { continue }
+            all.append(contentsOf: Core.callDecoded("parse_subtitles",
+                ["json": body], as: [SubtitleItem].self) ?? [])
+        }
+        return all
     }
     func pickSubtitle(_ subs: [SubtitleItem]) -> SubtitleItem? {
         let langs = settings["subtitle_langs"] as? [String] ?? ["vi", "vie", "en", "eng"]

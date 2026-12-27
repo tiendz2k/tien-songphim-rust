@@ -14,12 +14,21 @@ pub struct MediaItem {
     #[serde(default)] pub name: String,
     #[serde(default)] pub poster: Option<String>,
     #[serde(default)] pub background: Option<String>,
-    #[serde(default, rename = "releaseInfo")] pub release_info: Option<String>,
-    #[serde(default, rename = "imdbRating")] pub imdb_rating: Option<String>,
+    #[serde(default, rename = "releaseInfo", deserialize_with = "de_opt_string")] pub release_info: Option<String>,
+    #[serde(default, rename = "imdbRating", deserialize_with = "de_opt_string")] pub imdb_rating: Option<String>,
     #[serde(default)] pub description: Option<String>,
     #[serde(default)] pub genres: Vec<String>,
     #[serde(default)] pub runtime: Option<String>,
     #[serde(default)] pub videos: Vec<Episode>,
+}
+fn de_opt_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where D: serde::Deserializer<'de> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    })
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Episode {
@@ -78,8 +87,9 @@ impl StreamItem {
     }
     pub fn quality(&self) -> i64 {
         let t = self.label().to_lowercase();
+        if t.contains("hdcam") || t.contains(" cam") || t.starts_with("cam") { return 360; }
         for (q, keys) in [(2160, &["2160", "4k", "uhd"][..]), (1440, &["1440"][..]),
-            (1080, &["1080", "fhd"][..]), (720, &["720", "hd"][..]), (480, &["480"][..]), (360, &["360"][..])] {
+            (1080, &["1080", "fhd"][..]), (720, &["720"][..]), (480, &["480"][..]), (360, &["360"][..])] {
             if keys.iter().any(|k| t.contains(k)) { return q; }
         }
         0
@@ -126,7 +136,9 @@ pub fn subtitles_url(m: &str, kind: &str, id: &str) -> Result<String, String> {
 fn root(json: &str) -> Result<serde_json::Value, String> { serde_json::from_str(json).map_err(|e| e.to_string()) }
 pub fn parse_catalog(json: &str) -> Result<Vec<MediaItem>, String> {
     let v = root(json)?;
-    let mut items: Vec<MediaItem> = serde_json::from_value(v.get("metas").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
+    let arr = v.get("metas").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let mut items: Vec<MediaItem> = arr.into_iter()
+        .filter_map(|x| serde_json::from_value(x).ok()).collect();
     items.retain(|i| !i.id.is_empty() && !i.name.is_empty());
     Ok(items)
 }
@@ -136,11 +148,14 @@ pub fn parse_meta(json: &str) -> Result<MediaItem, String> {
 }
 pub fn parse_streams(json: &str) -> Result<Vec<StreamItem>, String> {
     let v = root(json)?;
-    serde_json::from_value(v.get("streams").cloned().unwrap_or_default()).map_err(|e| e.to_string())
+    let arr = v.get("streams").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    Ok(arr.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect())
 }
 pub fn parse_subtitles(json: &str) -> Result<Vec<Subtitle>, String> {
     let v = root(json)?;
-    let mut s: Vec<Subtitle> = serde_json::from_value(v.get("subtitles").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
+    let arr = v.get("subtitles").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let mut s: Vec<Subtitle> = arr.into_iter()
+        .filter_map(|x| serde_json::from_value(x).ok()).collect();
     s.retain(|x| x.url.starts_with("https://") || x.url.starts_with("http://"));
     Ok(s)
 }
@@ -164,8 +179,13 @@ pub fn rank_streams(streams: &[StreamItem], preferred_quality: i64) -> Vec<Strea
 }
 pub fn pick_subtitle<'a>(subs: &'a [Subtitle], preferred: &[&str]) -> Option<&'a Subtitle> {
     for p in preferred {
-        if let Some(s) = subs.iter().find(|s| s.lang.eq_ignore_ascii_case(p)
-            || s.lang.to_lowercase().starts_with(&format!("{}-", p.to_lowercase()))) { return Some(s); }
+        let pl = p.to_lowercase();
+        if let Some(s) = subs.iter().find(|s| {
+            let l = s.lang.to_lowercase();
+            l == pl || l.starts_with(&format!("{}-", pl))
+                || (pl == "vi" && (l.starts_with("vie") || l.starts_with("viet")))
+                || (pl == "en" && (l.starts_with("eng") || l.starts_with("english")))
+        }) { return Some(s); }
     }
     subs.first()
 }
@@ -181,8 +201,14 @@ fn parse_ts(s: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + sec)
 }
 fn strip_tags(s: &str) -> String {
-    let mut out = String::new(); let mut tag = false;
-    for c in s.chars() { match c { '<' => tag = true, '>' => tag = false, _ if !tag => out.push(c), _ => {} } }
+    let mut out = String::new(); let mut tag = false; let mut brace = false;
+    for c in s.chars() {
+        match c {
+            '<' => tag = true, '>' => tag = false,
+            '{' => brace = true, '}' => brace = false,
+            _ if !tag && !brace => out.push(c), _ => {}
+        }
+    }
     out.trim().to_string()
 }
 pub fn parse_cues(text: &str) -> Vec<Cue> {
@@ -592,6 +618,26 @@ mod tests {
         assert_eq!(got[0].as_deref(), Some("Xin chào"));
         // Khác provider không dùng chung cache.
         assert_eq!(cache.lookup(TranslateProvider::Muse, &lines).1.len(), 2);
+    }
+    #[test]
+    fn audit_fixes_lenient_parse() {
+        // rating dạng số + 1 item hỏng không giết cả catalog
+        let items = parse_catalog(r#"{"metas":[
+          {"id":"tt1","type":"movie","name":"A","imdbRating":8.1,"releaseInfo":2024},
+          {"id":123}, {"id":"tt2","type":"movie","name":"B"}]}"#).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].imdb_rating.as_deref(), Some("8.1"));
+        // HDCAM không phải 720p
+        let st = parse_streams(r#"{"streams":[{"name":"HDCAM 1080","url":"https://x/a.mp4"}]}"#).unwrap();
+        assert_eq!(st[0].quality(), 360);
+        // phụ đề lang vie/vietnamese được chọn cho vi
+        let subs = parse_subtitles(r#"{"subtitles":[
+          {"id":"1","url":"https://x/en.srt","lang":"eng"},
+          {"id":"2","url":"https://x/vi.srt","lang":"vie"}]}"#).unwrap();
+        assert_eq!(pick_subtitle(&subs, &["vi", "en"]).unwrap().id, "2");
+        // cue có tag ASS override
+        let cues = parse_cues("1\n00:00:01,000 --> 00:00:02,000\n{\\an8}Chào\n");
+        assert_eq!(cues[0].text, "Chào");
     }
     #[test]
     fn ffi_dispatch_translate_plan() {

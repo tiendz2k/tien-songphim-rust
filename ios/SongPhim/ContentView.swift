@@ -55,6 +55,11 @@ struct HomeView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 14) {
                                 ForEach(store.continueWatching) { p in
+                                  NavigationLink {
+                                    DetailView(addon: store.addons.first ?? "",
+                                               item: Item(id: p.baseID, type: p.kind.isEmpty ? "movie" : p.kind,
+                                                          name: p.name, poster: p.poster))
+                                  } label: {
                                     VStack(alignment: .leading, spacing: 6) {
                                         AsyncImage(url: URL(string: p.poster ?? "")) { img in
                                             img.resizable().scaledToFill()
@@ -63,6 +68,7 @@ struct HomeView: View {
                                         ProgressView(value: p.fraction).tint(.purple)
                                         Text(p.name).font(.subheadline).lineLimit(1).frame(width: 160, alignment: .leading)
                                     }
+                                  }.buttonStyle(.plain)
                                 }
                             }
                         }
@@ -251,26 +257,125 @@ struct DetailView: View {
     }
 }
 
+// Model phát phim dạng class: sửa lỗi phụ đề không hiện (closure cũ
+// chụp bản sao cues rỗng), lưu tiến trình định kỳ, báo lỗi nguồn,
+// tự phát tập tiếp theo nếu bật trong Cài đặt.
+@MainActor
+final class PlayerModel: ObservableObject {
+    @Published var player: AVPlayer? = nil
+    @Published var currentText = ""
+    @Published var errorText = ""
+    var cues: [Cue] = []
+    var observer: Any? = nil
+    var endObserver: NSObjectProtocol? = nil
+    var lastSave: Double = 0
+    var store: Store? = nil
+    var addon = ""; var item: Item? = nil; var episode: Episode? = nil
+    var playID: String { episode?.id ?? item?.id ?? "" }
+
+    func start(store: Store, addon: String, item: Item, episode: Episode?, streamURL: String) async {
+        self.store = store; self.addon = addon; self.item = item; self.episode = episode
+        await play(urlString: streamURL)
+        await loadSubtitles()
+    }
+    func play(urlString: String) async {
+        guard let url = URL(string: urlString) else { errorText = "Địa chỉ nguồn phát không hợp lệ."; return }
+        let p = AVPlayer(url: url)
+        player = p
+        if let prog = store?.continueWatching.first(where: { $0.item_id == playID }),
+           prog.position_secs > 5 {
+            await p.seek(to: CMTime(seconds: prog.position_secs, preferredTimescale: 600))
+        }
+        p.play()
+        if let observer { p.removeTimeObserver(observer) }
+        observer = p.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
+            guard let self else { return }
+            let secs = t.seconds
+            Task { @MainActor in
+                self.currentText = self.cues.first { secs >= $0.start && secs <= $0.end }?.text ?? ""
+                if secs - self.lastSave > 10 { self.lastSave = secs; self.saveProgress() }
+                if let item = self.player?.currentItem, item.status == .failed {
+                    self.errorText = "Nguồn này phát không được (định dạng hoặc liên kết hỏng). Quay lại chọn nguồn khác nhé."
+                }
+            }
+        }
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: p.currentItem, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.playNextIfEnabled() }
+        }
+    }
+    func loadSubtitles() async {
+        guard let store, let item else { return }
+        let subs = await store.subtitles(addon: addon, type: item.type, id: playID)
+        guard let sub = store.pickSubtitle(subs) else { return }
+        var loaded = await store.cues(for: sub)
+        if !sub.lang.lowercased().hasPrefix("vi") && !sub.lang.lowercased().hasPrefix("vie") {
+            loaded = await store.translateCues(loaded)
+        }
+        cues = loaded
+    }
+    func playNextIfEnabled() async {
+        saveProgress()
+        guard let store, let item,
+              store.settings["autoplay_next"] as? Bool == true,
+              let ep = episode,
+              let idx = item.videos.firstIndex(where: { $0.id == ep.id }),
+              idx + 1 < item.videos.count else { return }
+        episode = item.videos[idx + 1]
+        cues = []; currentText = ""
+        let streams = await store.streams(addon: addon, type: item.type, id: playID)
+        guard let next = streams.first(where: { $0.playable }), let url = next.url else {
+            errorText = "Tập tiếp theo chưa có nguồn phát trực tiếp."
+            return
+        }
+        await play(urlString: url)
+        await loadSubtitles()
+    }
+    func saveProgress() {
+        guard let store, let item, let player,
+              let dur = player.currentItem?.duration.seconds,
+              dur.isFinite, dur > 0 else { return }
+        let progress: [String: Any] = [
+            "item_id": playID, "kind": item.type,
+            "name": episode.map { "\(item.name) — \($0.label)" } ?? item.name,
+            "poster": item.poster ?? "",
+            "position_secs": player.currentTime().seconds, "duration_secs": dur,
+            "updated_at": Int64(Date().timeIntervalSince1970)]
+        store.applyLibrary(action: "save_progress", extra: ["progress": progress])
+    }
+    func stop() {
+        saveProgress()
+        if let observer, let player { player.removeTimeObserver(observer) }
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        player?.pause()
+    }
+}
+
 struct PlayerView: View {
     @EnvironmentObject var store: Store
     let addon: String
     let item: Item
     let episode: Episode?
     let streamURL: String
-    @State var player: AVPlayer? = nil
-    @State var cues: [Cue] = []
-    @State var currentText = ""
-    @State var timeObserver: Any? = nil
-    var playID: String { episode?.id ?? item.id }
+    @StateObject var model = PlayerModel()
     var body: some View {
         ZStack(alignment: .bottom) {
-            if let player {
+            if let player = model.player {
                 VideoPlayer(player: player).ignoresSafeArea(edges: .horizontal)
             } else {
                 ProgressView("Đang chuẩn bị phát…")
             }
-            if !currentText.isEmpty {
-                Text(currentText)
+            if !model.errorText.isEmpty {
+                Text(model.errorText)
+                    .font(.subheadline).foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(12).background(.red.opacity(0.8)).cornerRadius(10)
+                    .padding(.bottom, 110).padding(.horizontal)
+            }
+            if !model.currentText.isEmpty {
+                Text(model.currentText)
                     .font(.headline).foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 12).padding(.vertical, 6)
@@ -278,52 +383,11 @@ struct PlayerView: View {
                     .padding(.bottom, 64).padding(.horizontal)
             }
         }
-        .navigationTitle(episode?.label ?? item.name)
+        .navigationTitle(model.episode?.label ?? episode?.label ?? item.name)
         .navigationBarTitleDisplayMode(.inline)
-        .task { await start() }
-        .onDisappear {
-            saveProgress()
-            if let timeObserver, let player { player.removeTimeObserver(timeObserver) }
-            player?.pause()
-        }
-    }
-    func start() async {
-        guard let url = URL(string: streamURL) else { return }
-        let p = AVPlayer(url: url)
-        player = p
-        // Xem tiếp đúng chỗ
-        if let prog = store.continueWatching.first(where: { $0.item_id == playID }),
-           prog.position_secs > 5 {
-            await p.seek(to: CMTime(seconds: prog.position_secs, preferredTimescale: 600))
-        }
-        p.play()
-        timeObserver = p.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { t in
-            let secs = t.seconds
-            currentText = cues.first { secs >= $0.start && secs <= $0.end }?.text ?? ""
-        }
-        // Phụ đề: chọn theo ưu tiên (Việt trước), dịch nếu bật
-        let subs = await store.subtitles(addon: addon, type: item.type, id: playID)
-        if let sub = store.pickSubtitle(subs) {
-            var loaded = await store.cues(for: sub)
-            let isVietnamese = sub.lang.lowercased().hasPrefix("vi")
-            if !isVietnamese {
-                loaded = await store.translateCues(loaded)
-            }
-            cues = loaded
-        }
-    }
-    func saveProgress() {
-        guard let player, let dur = player.currentItem?.duration.seconds,
-              dur.isFinite, dur > 0 else { return }
-        let pos = player.currentTime().seconds
-        let progress: [String: Any] = [
-            "item_id": playID, "kind": item.type,
-            "name": episode.map { "\(item.name) — \($0.label)" } ?? item.name,
-            "poster": item.poster ?? "",
-            "position_secs": pos, "duration_secs": dur,
-            "updated_at": Int64(Date().timeIntervalSince1970)]
-        store.applyLibrary(action: "save_progress", extra: ["progress": progress])
+        .task { await model.start(store: store, addon: addon, item: item,
+                                  episode: episode, streamURL: streamURL) }
+        .onDisappear { model.stop() }
     }
 }
 
@@ -331,6 +395,7 @@ struct SettingsView: View {
     @EnvironmentObject var store: Store
     @State var newAddon = ""
     @State var apiKey = ""
+    @State var addonError = ""
     var settings: [String: Any] { store.settings }
     var translateEnabled: Bool { settings["translate_enabled"] as? Bool ?? false }
     var provider: String { settings["translate_provider"] as? String ?? "gemini" }
@@ -351,9 +416,16 @@ struct SettingsView: View {
                     TextField("https://…/manifest.json", text: $newAddon)
                         .autocapitalization(.none).keyboardType(.URL).autocorrectionDisabled()
                     Button("Thêm addon và tải thư viện") {
+                        let before = store.addons.count
                         store.applyLibrary(action: "add_addon", extra: ["url": newAddon])
+                        if store.addons.count == before && !newAddon.trimmingCharacters(in: .whitespaces).isEmpty {
+                            addonError = "Không thêm được: địa chỉ phải là HTTPS dạng https://…/manifest.json"
+                        } else { addonError = "" }
                         newAddon = ""
                         Task { await store.loadCatalogs() }
+                    }
+                    if !addonError.isEmpty {
+                        Text(addonError).font(.footnote).foregroundStyle(.red)
                     }
                     Text("App không kèm nguồn nào; cậu tự thêm manifest của mình, chỉ HTTPS.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -371,6 +443,8 @@ struct SettingsView: View {
                         Text("Gemini").tag("gemini")
                         Text("Muse").tag("Muse")
                     }
+                    TextField("Model (để trống dùng mặc định)", text: modelBinding)
+                        .autocapitalization(.none).autocorrectionDisabled()
                     SecureField(provider == "Muse" ? "API key Muse của cậu" : "API key Gemini của cậu",
                                 text: $apiKey)
                         .autocapitalization(.none).autocorrectionDisabled()
@@ -406,6 +480,10 @@ struct SettingsView: View {
     var translateBinding: Binding<Bool> {
         Binding(get: { translateEnabled },
                 set: { v in updateSettings { $0["translate_enabled"] = v } })
+    }
+    var modelBinding: Binding<String> {
+        Binding(get: { settings["translate_model"] as? String ?? "" },
+                set: { v in updateSettings { $0["translate_model"] = v } })
     }
     var providerBinding: Binding<String> {
         Binding(get: { provider },
