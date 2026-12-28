@@ -20,6 +20,20 @@ pub struct MediaItem {
     #[serde(default)] pub genres: Vec<String>,
     #[serde(default)] pub runtime: Option<String>,
     #[serde(default)] pub videos: Vec<Episode>,
+    #[serde(default)] pub trailers: Vec<Trailer>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Trailer {
+    #[serde(default)] pub source: String,
+    #[serde(default, rename = "type")] pub kind: String,
+}
+impl MediaItem {
+    pub fn trailer_url(&self) -> Option<String> {
+        self.trailers.iter().find(|t| !t.source.is_empty()).map(|t| {
+            if t.source.starts_with("http") { t.source.clone() }
+            else { format!("https://www.youtube.com/watch?v={}", t.source) }
+        })
+    }
 }
 fn de_opt_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
 where D: serde::Deserializer<'de> {
@@ -47,7 +61,8 @@ pub struct CatalogDef {
     #[serde(default)] pub extra: Vec<ExtraDef>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct ExtraDef { pub name: String, #[serde(default, rename = "isRequired")] pub is_required: bool }
+pub struct ExtraDef { pub name: String, #[serde(default, rename = "isRequired")] pub is_required: bool,
+    #[serde(default)] pub options: Vec<String> }
 impl CatalogDef { pub fn supports_search(&self) -> bool { self.extra.iter().any(|e| e.name == "search") } }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
@@ -122,6 +137,22 @@ pub fn catalog_url(m: &str, kind: &str, id: &str, search: Option<&str>) -> Resul
         Some(q) => format!("{}/catalog/{}/{}/search={}.json", b, enc(kind), enc(id), enc(q.trim())),
         None => format!("{}/catalog/{}/{}.json", b, enc(kind), enc(id)),
     })
+}
+/// Catalog với extra kiểu Stremio: genre=Action&skip=100 (phân trang/lọc thể loại).
+pub fn catalog_url_extra(m: &str, kind: &str, id: &str, extra: &BTreeMap<String, String>) -> Result<String, String> {
+    let b = addon_base(m)?;
+    let parts: Vec<String> = extra.iter().filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
+    Ok(if parts.is_empty() {
+        format!("{}/catalog/{}/{}.json", b, enc(kind), enc(id))
+    } else {
+        format!("{}/catalog/{}/{}/{}.json", b, enc(kind), enc(id), parts.join("&"))
+    })
+}
+pub fn filter_genre<'a>(items: &'a [MediaItem], genre: &str) -> Vec<&'a MediaItem> {
+    if genre.is_empty() { return items.iter().collect(); }
+    let g = fold(genre);
+    items.iter().filter(|i| i.genres.iter().any(|x| fold(x) == g)).collect()
 }
 pub fn meta_url(m: &str, kind: &str, id: &str) -> Result<String, String> {
     Ok(format!("{}/meta/{}/{}.json", addon_base(m)?, enc(kind), enc(id)))
@@ -352,7 +383,18 @@ pub struct Settings {
     #[serde(default)] pub translate_enabled: bool,
     #[serde(default = "default_provider")] pub translate_provider: TranslateProvider,
     #[serde(default)] pub translate_model: String,
+    // Trình phát MPV (theo bảng Video của Nuvio)
+    #[serde(default = "default_video_mode")] pub video_mode: String, // native_edr|sdr|compat|custom
+    #[serde(default = "default_tone")] pub tone_mapping: String, // auto|bt.2390|mobius|reinhard|hable|gamma|clip
+    #[serde(default = "default_true")] pub hdr_auto: bool,
+    #[serde(default)] pub subtitle_delay: f64,
+    #[serde(default = "default_sub_scale")] pub subtitle_scale: f64,
+    #[serde(default = "default_speed")] pub playback_speed: f64,
 }
+fn default_video_mode() -> String { "native_edr".into() }
+fn default_tone() -> String { "auto".into() }
+fn default_sub_scale() -> f64 { 1.0 }
+fn default_speed() -> f64 { 1.0 }
 fn default_sub_langs() -> Vec<String> { vec!["vi".into(), "vie".into(), "en".into(), "eng".into()] }
 fn default_quality() -> i64 { 1080 }
 fn default_true() -> bool { true }
@@ -361,7 +403,9 @@ impl Default for Settings {
     fn default() -> Self {
         Settings { addons: vec![], subtitle_langs: default_sub_langs(), preferred_quality: 1080,
             autoplay_next: true, translate_enabled: false, translate_provider: default_provider(),
-            translate_model: String::new() }
+            translate_model: String::new(), video_mode: default_video_mode(),
+            tone_mapping: default_tone(), hdr_auto: true, subtitle_delay: 0.0,
+            subtitle_scale: 1.0, playback_speed: 1.0 }
     }
 }
 impl Settings {
@@ -370,12 +414,65 @@ impl Settings {
         else { self.translate_model.trim().into() }
     }
 }
+/// Map cài đặt Video -> option MPV (gpu-next/MoltenVK như Nuvio).
+pub fn player_options(s: &Settings) -> BTreeMap<String, String> {
+    let mut o = BTreeMap::new();
+    let tone = if s.tone_mapping.is_empty() { "auto" } else { s.tone_mapping.as_str() };
+    match s.video_mode.as_str() {
+        "sdr" => {
+            o.insert("target-colorspace-hint".into(), "no".into());
+            o.insert("target-prim".into(), "bt.709".into());
+            o.insert("target-trc".into(), "srgb".into());
+            o.insert("tone-mapping".into(), if tone == "auto" { "bt.2390".into() } else { tone.into() });
+        }
+        "compat" => {
+            o.insert("target-colorspace-hint".into(), "no".into());
+            o.insert("tone-mapping".into(), "clip".into());
+        }
+        "custom" => {
+            o.insert("target-colorspace-hint".into(), if s.hdr_auto { "yes" } else { "no" }.into());
+            o.insert("tone-mapping".into(), tone.into());
+        }
+        _ => { // native_edr
+            o.insert("target-colorspace-hint".into(), "yes".into());
+            o.insert("tone-mapping".into(), tone.into());
+        }
+    }
+    o.insert("hdr-compute-peak".into(), if s.hdr_auto { "yes" } else { "no" }.into());
+    o.insert("sub-delay".into(), format!("{:.2}", s.subtitle_delay));
+    o.insert("sub-scale".into(), format!("{:.2}", s.subtitle_scale.clamp(0.5, 2.0)));
+    o.insert("speed".into(), format!("{:.2}", s.playback_speed.clamp(0.25, 3.0)));
+    o
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Track {
+    pub id: i64,
+    #[serde(rename = "type", default)] pub kind: String,
+    #[serde(default)] pub title: Option<String>,
+    #[serde(default)] pub lang: Option<String>,
+    #[serde(default)] pub selected: bool,
+    #[serde(default)] pub external: bool,
+}
+impl Track {
+    pub fn label(&self) -> String {
+        let mut parts = vec![];
+        if let Some(t) = &self.title { if !t.is_empty() { parts.push(t.clone()); } }
+        if let Some(l) = &self.lang { if !l.is_empty() { parts.push(l.clone()); } }
+        if parts.is_empty() { parts.push(format!("Track {}", self.id)); }
+        if self.external { parts.push("(ngoài)".into()); }
+        parts.join(" · ")
+    }
+}
+pub fn parse_tracks(json: &str) -> Vec<Track> {
+    serde_json::from_str::<Vec<Track>>(json).unwrap_or_default()
+}
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Library {
     #[serde(default)] pub favorites: BTreeMap<String, MediaItem>,
     #[serde(default)] pub progress: BTreeMap<String, Progress>,
     #[serde(default)] pub settings: Settings,
     #[serde(default)] pub translation_cache: TranslationCache,
+    #[serde(default)] pub watched: BTreeMap<String, MediaItem>,
 }
 pub fn fold(s: &str) -> String {
     s.to_lowercase().chars().map(|c| match c {
@@ -408,6 +505,10 @@ impl Library {
         let full = format!("{}/manifest.json", addon_base(url)?);
         if !self.settings.addons.contains(&full) { self.settings.addons.push(full); }
         Ok(())
+    }
+    pub fn toggle_watched(&mut self, item: MediaItem) -> bool {
+        if self.watched.remove(&item.id).is_some() { false }
+        else { self.progress.remove(&item.id); self.watched.insert(item.id.clone(), item); true }
     }
     pub fn remove_addon(&mut self, url: &str) { self.settings.addons.retain(|a| a != url); }
 }
@@ -486,6 +587,10 @@ fn dispatch(op: &str, v: &serde_json::Value) -> Result<serde_json::Value, String
                 }
                 "add_addon" => lib.add_addon(&s("url"))?,
                 "remove_addon" => lib.remove_addon(&s("url")),
+                "toggle_watched" => {
+                    let item: MediaItem = serde_json::from_value(v.get("item").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
+                    extra = serde_json::json!({"watched": lib.toggle_watched(item)});
+                }
                 "set_settings" => {
                     lib.settings = serde_json::from_value(v.get("settings").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
                 }
@@ -496,6 +601,31 @@ fn dispatch(op: &str, v: &serde_json::Value) -> Result<serde_json::Value, String
                 other => return Err(format!("action lạ: {}", other)),
             }
             serde_json::json!({"state": lib, "continue": lib.continue_watching(), "extra": extra})
+        }
+        "catalog_url_extra" => {
+            let extra: BTreeMap<String, String> = serde_json::from_value(v.get("extra").cloned().unwrap_or_default()).unwrap_or_default();
+            serde_json::json!({"url": catalog_url_extra(&s("manifest"), &s("type"), &s("id"), &extra)?})
+        }
+        "filter_genre" => {
+            let items: Vec<MediaItem> = serde_json::from_value(v.get("items").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
+            serde_json::to_value(filter_genre(&items, &s("genre"))).unwrap()
+        }
+        "trailer_url" => {
+            let item: MediaItem = serde_json::from_value(v.get("item").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
+            serde_json::json!({"url": item.trailer_url()})
+        }
+        "player_options" => {
+            let st: Settings = serde_json::from_value(v.get("settings").cloned().unwrap_or_default()).unwrap_or_default();
+            serde_json::to_value(player_options(&st)).unwrap()
+        }
+        "parse_tracks" => {
+            let tracks = parse_tracks(&s("json"));
+            let out: Vec<serde_json::Value> = tracks.iter().map(|t| {
+                let mut v = serde_json::to_value(t).unwrap();
+                v["label"] = serde_json::json!(t.label());
+                v
+            }).collect();
+            serde_json::to_value(out).unwrap()
         }
         "search" => {
             let items: Vec<MediaItem> = serde_json::from_value(v.get("items").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
@@ -646,5 +776,37 @@ mod tests {
         assert_eq!(v["missing_idx"], serde_json::json!([0]));
         assert!(v["endpoint"].as_str().unwrap().starts_with("https://generativelanguage.googleapis.com/"));
         assert!(dispatch("nope", &serde_json::json!({})).is_err());
+    }
+    #[test]
+    fn parity_catalog_genre_trailer_watched_player_tracks() {
+        let mut extra = BTreeMap::new();
+        extra.insert("genre".into(), "Action".into());
+        extra.insert("skip".into(), "100".into());
+        assert_eq!(catalog_url_extra("https://x.example/manifest.json", "movie", "top", &extra).unwrap(),
+            "https://x.example/catalog/movie/top/genre=Action&skip=100.json");
+        let items = vec![
+            MediaItem { id: "1".into(), name: "A".into(), genres: vec!["Action".into()], ..Default::default() },
+            MediaItem { id: "2".into(), name: "B".into(), genres: vec!["Drama".into()], ..Default::default() }];
+        assert_eq!(filter_genre(&items, "action").len(), 1);
+        assert_eq!(filter_genre(&items, "").len(), 2);
+        let meta = parse_meta(r#"{"meta":{"id":"tt1","type":"movie","name":"A","trailers":[{"source":"abc123","type":"Trailer"}]}}"#).unwrap();
+        assert_eq!(meta.trailer_url().as_deref(), Some("https://www.youtube.com/watch?v=abc123"));
+        let mut lib = Library::default();
+        assert!(lib.toggle_watched(items[0].clone()));
+        assert!(!lib.toggle_watched(items[0].clone()));
+        let mut st = Settings::default();
+        assert_eq!(player_options(&st)["target-colorspace-hint"], "yes");
+        st.video_mode = "sdr".into(); st.tone_mapping = "mobius".into();
+        st.subtitle_delay = 0.5; st.subtitle_scale = 9.0;
+        let o = player_options(&st);
+        assert_eq!(o["target-prim"], "bt.709");
+        assert_eq!(o["tone-mapping"], "mobius");
+        assert_eq!(o["sub-delay"], "0.50");
+        assert_eq!(o["sub-scale"], "2.00"); // clamp
+        let tracks = parse_tracks(r#"[{"id":1,"type":"audio","lang":"vie","selected":true},{"id":2,"type":"sub","title":"English","external":true}]"#);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].label(), "vie");
+        assert!(tracks[1].label().contains("ngoài"));
+        assert!(parse_tracks("junk").is_empty());
     }
 }

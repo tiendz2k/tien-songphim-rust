@@ -30,12 +30,12 @@ struct Item: Identifiable, Codable, Hashable {
     var poster: String?; var background: String?
     var releaseInfo: String?; var imdbRating: String?
     var description: String?; var genres: [String] = []
-    var runtime: String?; var videos: [Episode] = []
+    var runtime: String?; var videos: [Episode] = []; var trailers: [Trailer] = []
     init(id: String, type: String = "movie", name: String = "", poster: String? = nil) {
         self.id = id; self.type = type; self.name = name; self.poster = poster
     }
     enum CodingKeys: String, CodingKey {
-        case id, type, name, poster, background, releaseInfo, imdbRating, description, genres, runtime, videos
+        case id, type, name, poster, background, releaseInfo, imdbRating, description, genres, runtime, videos, trailers
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -50,7 +50,13 @@ struct Item: Identifiable, Codable, Hashable {
         genres = (try? c.decode([String].self, forKey: .genres)) ?? []
         runtime = try? c.decode(String.self, forKey: .runtime)
         videos = (try? c.decode([Episode].self, forKey: .videos)) ?? []
+        trailers = (try? c.decode([Trailer].self, forKey: .trailers)) ?? []
     }
+}
+struct Trailer: Codable, Hashable { var source: String = ""; var type: String = "" }
+struct TrackItem: Codable, Hashable, Identifiable {
+    var id: Int; var type: String = ""; var title: String?; var lang: String?
+    var selected: Bool = false; var external: Bool = false; var label: String = ""
 }
 struct Episode: Identifiable, Codable, Hashable {
     var id: String; var title: String = ""
@@ -99,7 +105,7 @@ struct CatalogDef: Codable, Hashable {
         extra = (try? c.decode([ExtraDef].self, forKey: .extra)) ?? []
     }
 }
-struct ExtraDef: Codable, Hashable { var name: String; var isRequired: Bool? }
+struct ExtraDef: Codable, Hashable { var name: String; var isRequired: Bool?; var options: [String]? }
 
 // Keychain: API key của Tiến, chỉ trên máy, không vào state/IPA.
 enum Keychain {
@@ -144,6 +150,34 @@ final class Store: ObservableObject {
         return (try? JSONDecoder().decode([Item].self, from: d)) ?? []
     }
     func isFavorite(_ id: String) -> Bool { (state["favorites"] as? [String: Any])?[id] != nil }
+    var watched: [Item] {
+        guard let w = state["watched"] as? [String: Any],
+              let d = try? JSONSerialization.data(withJSONObject: Array(w.values)) else { return [] }
+        return (try? JSONDecoder().decode([Item].self, from: d)) ?? []
+    }
+    func isWatched(_ id: String) -> Bool { (state["watched"] as? [String: Any])?[id] != nil }
+    func updateSettings(_ mutate: (inout [String: Any]) -> Void) {
+        var s = settings; mutate(&s)
+        applyLibrary(action: "set_settings", extra: ["settings": s])
+    }
+    func playerOptions() -> [String: String] {
+        (Core.call("player_options", ["settings": settings]) as? [String: String]) ?? [:]
+    }
+    func trailerURL(_ item: Item) -> String? {
+        (Core.call("trailer_url", ["item": jsonObject(item)]) as? [String: Any])?["url"] as? String
+    }
+    func filterGenre(_ items: [Item], genre: String) -> [Item] {
+        Core.callDecoded("filter_genre", ["items": jsonObject(items), "genre": genre], as: [Item].self) ?? items
+    }
+    func catalogPage(addon: String, catalog: CatalogDef, skip: Int, genre: String) async -> [Item] {
+        var extra: [String: String] = [:]
+        if skip > 0 { extra["skip"] = String(skip) }
+        if !genre.isEmpty { extra["genre"] = genre }
+        guard let url = (Core.call("catalog_url_extra",
+                ["manifest": addon, "type": catalog.type, "id": catalog.id, "extra": extra]) as? [String: Any])?["url"] as? String,
+              let body = await fetchText(url) else { return [] }
+        return Core.callDecoded("parse_catalog", ["json": body], as: [Item].self) ?? []
+    }
 
     init() { loadState() }
 

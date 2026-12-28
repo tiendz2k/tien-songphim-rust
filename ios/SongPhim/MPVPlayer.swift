@@ -33,6 +33,7 @@ final class MPVViewController: UIViewController {
     private var pendingURL: String?
     private var pendingStart: Double = 0
     private var pendingSubtitle: String?
+    private var pendingOptions: [String: String]?
     private var destroyed = false
 
     override func viewDidLoad() {
@@ -46,6 +47,7 @@ final class MPVViewController: UIViewController {
         setupMPV()
         if let pendingURL { load(urlString: pendingURL, start: pendingStart) }
         if let pendingSubtitle { addSubtitle(urlString: pendingSubtitle) }
+        if let pendingOptions { applyOptions(pendingOptions); pendingOptions = nil }
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
@@ -109,6 +111,21 @@ final class MPVViewController: UIViewController {
         return v > 0
     }
     func seek(to seconds: Double) { command("seek", [String(seconds), "absolute"]) }
+    func applyOptions(_ opts: [String: String]) {
+        guard let mpv else { pendingOptions = opts; return }
+        for (k, v) in opts { mpv_set_option_string(mpv, k, v) }
+    }
+    func trackListJSON() -> String {
+        guard let mpv, let c = mpv_get_property_string(mpv, "track-list") else { return "[]" }
+        defer { mpv_free(c) }
+        return String(cString: c)
+    }
+    func selectTrack(kind: String, id: Int?) {
+        guard let mpv else { return }
+        // aid/sid: số id, "no" tắt phụ đề, "auto" tự chọn
+        mpv_set_option_string(mpv, kind == "audio" ? "aid" : "sid",
+                              id.map(String.init) ?? "no")
+    }
     func shutdown() {
         guard !destroyed, let mpv else { return }
         destroyed = true

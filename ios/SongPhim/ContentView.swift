@@ -74,19 +74,8 @@ struct HomeView: View {
                         }
                     }
                     ForEach(Array(store.catalogs.enumerated()), id: \.offset) { _, row in
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("\(row.catalog.displayName) · \(row.manifest.name)").font(.title3.bold())
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(alignment: .top, spacing: 14) {
-                                    ForEach(row.items) { item in
-                                        NavigationLink {
-                                            DetailView(addon: row.addon, item: item)
-                                        } label: { PosterCard(item: item) }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                        }
+                        CatalogRowView(addon: row.addon, manifestName: row.manifest.name,
+                                       catalog: row.catalog, initialItems: row.items)
                     }
                 }.padding()
             }
@@ -145,12 +134,23 @@ struct LibraryView: View {
                         Text("Chưa có phim yêu thích. Mở chi tiết phim và bấm trái tim để lưu.")
                             .foregroundStyle(.secondary)
                     }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 120))], spacing: 16) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 130, maximum: 180))], spacing: 16) {
                         ForEach(store.favorites) { item in
                             NavigationLink {
                                 DetailView(addon: store.addons.first ?? "", item: item)
                             } label: { PosterCard(item: item) }
                             .buttonStyle(.plain)
+                        }
+                    }
+                    if !store.watched.isEmpty {
+                        Text("Đã xem").font(.title3.bold())
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 130, maximum: 180))], spacing: 16) {
+                            ForEach(store.watched) { item in
+                                NavigationLink {
+                                    DetailView(addon: store.addons.first ?? "", item: item)
+                                } label: { PosterCard(item: item) }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
                 }.padding()
@@ -194,6 +194,18 @@ struct DetailView: View {
                         Label(store.isFavorite(item.id) ? "Đã yêu thích" : "Yêu thích",
                               systemImage: store.isFavorite(item.id) ? "heart.fill" : "heart")
                     }.buttonStyle(.bordered)
+                    Button {
+                        store.applyLibrary(action: "toggle_watched",
+                                           extra: ["item": store.jsonObject(item)])
+                    } label: {
+                        Label(store.isWatched(item.id) ? "Đã xem" : "Đánh dấu đã xem",
+                              systemImage: store.isWatched(item.id) ? "checkmark.circle.fill" : "checkmark.circle")
+                    }.buttonStyle(.bordered)
+                    if let trailer = store.trailerURL(item), let url = URL(string: trailer) {
+                        Link(destination: url) {
+                            Label("Trailer", systemImage: "play.rectangle")
+                        }.buttonStyle(.bordered)
+                    }
                     if loadingStreams { ProgressView() }
                 }
                 if let d = item.description, !d.isEmpty { Text(d) }
@@ -293,6 +305,7 @@ final class PlayerModel: ObservableObject {
             guard let self, !self.useFallback else { return }
             Task { @MainActor in await self.fallbackToAVPlayer() }
         }
+        mpv.applyOptions(store.playerOptions())
         await play(urlString: streamURL)
         await loadSubtitles()
     }
@@ -353,6 +366,15 @@ final class PlayerModel: ObservableObject {
             cues = loaded
         }
     }
+    func tracks() -> [TrackItem] {
+        guard let store else { return [] }
+        _ = store
+        return Core.callDecoded("parse_tracks", ["json": mpv.trackListJSON()], as: [TrackItem].self) ?? []
+    }
+    func applyPlayerSettings() {
+        guard let store else { return }
+        mpv.applyOptions(store.playerOptions())
+    }
     func togglePause() {
         if useFallback {
             if paused { avPlayer?.play() } else { avPlayer?.pause() }
@@ -408,6 +430,7 @@ struct PlayerView: View {
     let episode: Episode?
     let streamURL: String
     @StateObject var model = PlayerModel()
+    @State var panel: String? = nil
     @State var scrubbing = false
     @State var scrubValue: Double = 0
     func timeText(_ s: Double) -> String {
@@ -437,6 +460,10 @@ struct PlayerView: View {
                     .background(.black.opacity(0.65)).cornerRadius(8)
                     .padding(.bottom, 96).padding(.horizontal)
             }
+            if let panel {
+                PlayerPanel(kind: panel, model: model)
+                    .padding(.bottom, 110).padding(.horizontal)
+            }
             VStack(spacing: 6) {
                 HStack(spacing: 16) {
                     Button { model.seek(to: max(0, model.position - 10)) } label: {
@@ -451,6 +478,15 @@ struct PlayerView: View {
                     Text("\(timeText(scrubbing ? scrubValue : model.position)) / \(timeText(model.duration))")
                         .font(.caption.monospacedDigit())
                     Spacer()
+                    Button { panel = panel == "video" ? nil : "video" } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    Button { panel = panel == "sub" ? nil : "sub" } label: {
+                        Image(systemName: "captions.bubble")
+                    }
+                    Button { panel = panel == "audio" ? nil : "audio" } label: {
+                        Image(systemName: "speaker.wave.2")
+                    }
                     Text(model.useFallback ? "iOS" : "MPV").font(.caption.bold())
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(.purple.opacity(0.7)).cornerRadius(6)
@@ -572,5 +608,182 @@ struct SettingsView: View {
     var providerBinding: Binding<String> {
         Binding(get: { provider },
                 set: { v in updateSettings { $0["translate_provider"] = v } })
+    }
+}
+
+
+struct CatalogRowView: View {
+    @EnvironmentObject var store: Store
+    let addon: String
+    let manifestName: String
+    let catalog: CatalogDef
+    let initialItems: [Item]
+    @State var items: [Item] = []
+    @State var genre = ""
+    @State var loadingMore = false
+    @State var exhausted = false
+    var genres: [String] {
+        let fromExtra = catalog.extra.first(where: { $0.name == "genre" })?.options ?? []
+        if !fromExtra.isEmpty { return fromExtra }
+        return Array(Set(items.flatMap { $0.genres })).sorted()
+    }
+    var shown: [Item] { store.filterGenre(items, genre: genre) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("\(catalog.displayName) · \(manifestName)").font(.title3.bold())
+                Spacer()
+                if loadingMore { ProgressView() }
+                else if !exhausted {
+                    Button("Xem thêm") {
+                        Task {
+                            loadingMore = true
+                            let more = await store.catalogPage(addon: addon, catalog: catalog,
+                                                               skip: items.count, genre: genre)
+                            let known = Set(items.map { $0.id })
+                            let fresh = more.filter { !known.contains($0.id) }
+                            items.append(contentsOf: fresh)
+                            if fresh.isEmpty { exhausted = true }
+                            loadingMore = false
+                        }
+                    }.font(.subheadline)
+                }
+            }
+            if !genres.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach([""] + genres, id: \.self) { g in
+                            Button(g.isEmpty ? "Tất cả" : g) { genre = g }
+                                .font(.caption.bold())
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(genre == g ? Color.purple : Color.secondary.opacity(0.2))
+                                .foregroundStyle(genre == g ? .white : .primary)
+                                .cornerRadius(12)
+                        }
+                    }
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(shown) { item in
+                        NavigationLink {
+                            DetailView(addon: addon, item: item)
+                        } label: { PosterCard(item: item) }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .onAppear { if items.isEmpty { items = initialItems } }
+    }
+}
+
+// Bảng Video/Phụ đề/Âm thanh kiểu Nuvio; giá trị lưu qua lõi Rust settings.
+struct PlayerPanel: View {
+    @EnvironmentObject var store: Store
+    let kind: String
+    let model: PlayerModel
+    @State var tracks: [TrackItem] = []
+    var settings: [String: Any] { store.settings }
+    func set(_ key: String, _ value: Any) {
+        store.updateSettings { $0[key] = value }
+        model.applyPlayerSettings()
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(kind == "video" ? "Video" : kind == "sub" ? "Phụ đề" : "Âm thanh")
+                    .font(.headline)
+                Spacer()
+                Button("Đặt lại") {
+                    store.updateSettings {
+                        $0["video_mode"] = "native_edr"; $0["tone_mapping"] = "auto"
+                        $0["hdr_auto"] = true; $0["subtitle_delay"] = 0.0
+                        $0["subtitle_scale"] = 1.0; $0["playback_speed"] = 1.0
+                    }
+                    model.applyPlayerSettings()
+                }.font(.caption)
+            }
+            if kind == "video" {
+                ForEach([("native_edr", "Native EDR", "Tối ưu cho iPhone và iPad có hỗ trợ HDR"),
+                         ("sdr", "SDR Tone Mapped", "Cân bằng vùng sáng và tối trên màn hình SDR"),
+                         ("compat", "Chế độ tương thích", "Giống với MPV trên iOS phiên bản cũ"),
+                         ("custom", "Tùy chỉnh", "Sử dụng các thiết lập nâng cao bên dưới")], id: \.0) { mode, title, sub in
+                    Button { set("video_mode", mode) } label: {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(title).foregroundStyle(.white)
+                                Text(sub).font(.caption).foregroundStyle(.white.opacity(0.6))
+                            }
+                            Spacer()
+                            if (settings["video_mode"] as? String ?? "native_edr") == mode {
+                                Image(systemName: "checkmark").foregroundStyle(.white)
+                            }
+                        }
+                    }
+                }
+                Toggle("Tự động nhận diện HDR", isOn: Binding(
+                    get: { settings["hdr_auto"] as? Bool ?? true },
+                    set: { set("hdr_auto", $0) })).foregroundStyle(.white)
+                Text("Tone Mapping").font(.subheadline.bold()).foregroundStyle(.white)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(["auto", "bt.2390", "mobius", "reinhard", "hable", "gamma", "clip"], id: \.self) { t in
+                            Button(t == "auto" ? "Auto" : t.capitalized) { set("tone_mapping", t) }
+                                .font(.caption.bold())
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background((settings["tone_mapping"] as? String ?? "auto") == t
+                                            ? Color.purple : Color.white.opacity(0.15))
+                                .foregroundStyle(.white).cornerRadius(12)
+                        }
+                    }
+                }
+                HStack {
+                    Text("Tốc độ").foregroundStyle(.white)
+                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { v in
+                        Button("\(v, specifier: "%.2g")x") { set("playback_speed", v) }
+                            .font(.caption.bold()).foregroundStyle(.white)
+                    }
+                }
+            } else {
+                let wanted = kind == "sub" ? "sub" : "audio"
+                let list = tracks.filter { $0.type == wanted }
+                if list.isEmpty {
+                    Text(model.useFallback ? "Trình phát iOS dự phòng không liệt kê track."
+                                           : "Chưa có track nào (phim chưa tải xong hoặc không có).")
+                        .font(.caption).foregroundStyle(.white.opacity(0.7))
+                }
+                ForEach(list) { track in
+                    Button { model.mpv.selectTrack(kind: wanted, id: track.id); tracks = model.tracks() } label: {
+                        HStack {
+                            Text(track.label).foregroundStyle(.white)
+                            Spacer()
+                            if track.selected { Image(systemName: "checkmark").foregroundStyle(.white) }
+                        }
+                    }
+                }
+                if kind == "sub" {
+                    Button { model.mpv.selectTrack(kind: "sub", id: nil); tracks = model.tracks() } label: {
+                        Text("Tắt phụ đề").foregroundStyle(.white)
+                    }
+                    HStack {
+                        Text("Độ trễ \(settings["subtitle_delay"] as? Double ?? 0, specifier: "%.1f")s")
+                            .foregroundStyle(.white)
+                        Button("-0.5") { set("subtitle_delay", (settings["subtitle_delay"] as? Double ?? 0) - 0.5) }
+                        Button("+0.5") { set("subtitle_delay", (settings["subtitle_delay"] as? Double ?? 0) + 0.5) }
+                    }.font(.caption.bold())
+                    HStack {
+                        Text("Cỡ chữ").foregroundStyle(.white)
+                        ForEach([0.75, 1.0, 1.25, 1.5], id: \.self) { v in
+                            Button("\(Int(v * 100))%") { set("subtitle_scale", v) }
+                                .font(.caption.bold()).foregroundStyle(.white)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(.black.opacity(0.85)).cornerRadius(16)
+        .onAppear { tracks = model.tracks() }
     }
 }
