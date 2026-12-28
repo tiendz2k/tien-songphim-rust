@@ -24,7 +24,7 @@ final class SongPhimMetalLayer: CAMetalLayer {
 
 final class MPVViewController: UIViewController {
     var mpv: OpaquePointer?
-    let metalLayer = SongPhimMetalLayer()
+    var metalLayer = SongPhimMetalLayer()
     let queue = DispatchQueue(label: "songphim.mpv", qos: .userInitiated)
     var onTime: ((Double, Double) -> Void)?   // (vị trí, thời lượng)
     var onPause: ((Bool) -> Void)?
@@ -150,7 +150,7 @@ final class MPVViewController: UIViewController {
                         }
                     }
                 case MPV_EVENT_END_FILE:
-                    var reason: Int32 = -1
+                    var reason: UInt32 = 999
                     if let data = event.pointee.data {
                         reason = UnsafePointer<mpv_event_end_file>(OpaquePointer(data)).pointee.reason.rawValue
                     }
