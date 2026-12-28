@@ -47,7 +47,7 @@ final class MPVViewController: UIViewController {
         setupMPV()
         if let pendingURL { load(urlString: pendingURL, start: pendingStart) }
         if let pendingSubtitle { addSubtitle(urlString: pendingSubtitle) }
-        if let pendingOptions { applyOptions(pendingOptions); pendingOptions = nil }
+        if let opts = pendingOptions { applyOptions(opts); pendingOptions = nil }
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
