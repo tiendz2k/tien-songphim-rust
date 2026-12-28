@@ -1,11 +1,18 @@
 name: SongPhim
 options: {bundleIdPrefix: com.tiendz2k}
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    exactVersion: 1.1.1
 targets:
   SongPhim:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
     sources: [SongPhim]
+    dependencies:
+      - package: MPVKit
+        product: MPVKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tiendz2k.songphim

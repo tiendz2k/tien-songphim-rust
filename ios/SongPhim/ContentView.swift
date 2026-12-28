@@ -257,45 +257,76 @@ struct DetailView: View {
     }
 }
 
-// Model phát phim dạng class: sửa lỗi phụ đề không hiện (closure cũ
-// chụp bản sao cues rỗng), lưu tiến trình định kỳ, báo lỗi nguồn,
-// tự phát tập tiếp theo nếu bật trong Cài đặt.
+// Model phát phim: MPV là trình phát chính (MKV/HEVC/DTS/ASS),
+// AVPlayer dự phòng khi MPV báo lỗi. Phụ đề tiếng Việt giao MPV/libass
+// render; phụ đề cần dịch API thì hiện overlay như trước.
 @MainActor
 final class PlayerModel: ObservableObject {
-    @Published var player: AVPlayer? = nil
+    @Published var useFallback = false
+    @Published var avPlayer: AVPlayer? = nil
     @Published var currentText = ""
     @Published var errorText = ""
+    @Published var paused = false
+    @Published var position: Double = 0
+    @Published var duration: Double = 0
+    let mpv = MPVViewController()
     var cues: [Cue] = []
     var observer: Any? = nil
     var endObserver: NSObjectProtocol? = nil
     var lastSave: Double = 0
     var store: Store? = nil
     var addon = ""; var item: Item? = nil; var episode: Episode? = nil
+    var streamURL = ""
     var playID: String { episode?.id ?? item?.id ?? "" }
 
     func start(store: Store, addon: String, item: Item, episode: Episode?, streamURL: String) async {
         self.store = store; self.addon = addon; self.item = item; self.episode = episode
+        mpv.onTime = { [weak self] pos, dur in
+            guard let self, !self.useFallback else { return }
+            self.position = pos; if dur > 0 { self.duration = dur }
+            self.currentText = self.cues.first { pos >= $0.start && pos <= $0.end }?.text ?? ""
+            if pos - self.lastSave > 10 { self.lastSave = pos; self.saveProgress() }
+        }
+        mpv.onPause = { [weak self] p in self?.paused = p }
+        mpv.onEnded = { [weak self] in Task { @MainActor in await self?.playNextIfEnabled() } }
+        mpv.onError = { [weak self] in
+            guard let self, !self.useFallback else { return }
+            Task { @MainActor in await self.fallbackToAVPlayer() }
+        }
         await play(urlString: streamURL)
         await loadSubtitles()
     }
+    func resumePosition() -> Double {
+        store?.continueWatching.first(where: { $0.item_id == playID })?.position_secs ?? 0
+    }
     func play(urlString: String) async {
+        streamURL = urlString; errorText = ""
+        if useFallback { await playAV(urlString: urlString); return }
+        mpv.load(urlString: urlString, start: resumePosition())
+    }
+    func fallbackToAVPlayer() async {
+        useFallback = true
+        errorText = "MPV không phát được nguồn này, đang thử trình phát iOS…"
+        await playAV(urlString: streamURL)
+    }
+    func playAV(urlString: String) async {
         guard let url = URL(string: urlString) else { errorText = "Địa chỉ nguồn phát không hợp lệ."; return }
         let p = AVPlayer(url: url)
-        player = p
-        if let prog = store?.continueWatching.first(where: { $0.item_id == playID }),
-           prog.position_secs > 5 {
-            await p.seek(to: CMTime(seconds: prog.position_secs, preferredTimescale: 600))
-        }
-        p.play()
+        avPlayer = p
+        let resume = resumePosition()
+        if resume > 5 { await p.seek(to: CMTime(seconds: resume, preferredTimescale: 600)) }
+        p.play(); paused = false
         if let observer { p.removeTimeObserver(observer) }
         observer = p.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] t in
             guard let self else { return }
             let secs = t.seconds
             Task { @MainActor in
+                self.position = secs
+                if let d = self.avPlayer?.currentItem?.duration.seconds, d.isFinite, d > 0 { self.duration = d }
                 self.currentText = self.cues.first { secs >= $0.start && secs <= $0.end }?.text ?? ""
                 if secs - self.lastSave > 10 { self.lastSave = secs; self.saveProgress() }
-                if let item = self.player?.currentItem, item.status == .failed {
+                if let item = self.avPlayer?.currentItem, item.status == .failed {
                     self.errorText = "Nguồn này phát không được (định dạng hoặc liên kết hỏng). Quay lại chọn nguồn khác nhé."
                 }
             }
@@ -310,11 +341,29 @@ final class PlayerModel: ObservableObject {
         guard let store, let item else { return }
         let subs = await store.subtitles(addon: addon, type: item.type, id: playID)
         guard let sub = store.pickSubtitle(subs) else { return }
-        var loaded = await store.cues(for: sub)
-        if !sub.lang.lowercased().hasPrefix("vi") && !sub.lang.lowercased().hasPrefix("vie") {
+        let lang = sub.lang.lowercased()
+        if lang.hasPrefix("vi") || lang.hasPrefix("vie") {
+            // Tiếng Việt: MPV/libass render trực tiếp (đẹp cả ASS);
+            // dự phòng AVPlayer thì dùng overlay cues.
+            if useFallback { cues = await store.cues(for: sub) }
+            else { cues = []; mpv.addSubtitle(urlString: sub.url) }
+        } else {
+            var loaded = await store.cues(for: sub)
             loaded = await store.translateCues(loaded)
+            cues = loaded
         }
-        cues = loaded
+    }
+    func togglePause() {
+        if useFallback {
+            if paused { avPlayer?.play() } else { avPlayer?.pause() }
+            paused.toggle()
+        } else { mpv.togglePause() }
+    }
+    func seek(to seconds: Double) {
+        position = seconds
+        if useFallback {
+            avPlayer?.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        } else { mpv.seek(to: seconds) }
     }
     func playNextIfEnabled() async {
         saveProgress()
@@ -324,7 +373,7 @@ final class PlayerModel: ObservableObject {
               let idx = item.videos.firstIndex(where: { $0.id == ep.id }),
               idx + 1 < item.videos.count else { return }
         episode = item.videos[idx + 1]
-        cues = []; currentText = ""
+        cues = []; currentText = ""; position = 0; duration = 0
         let streams = await store.streams(addon: addon, type: item.type, id: playID)
         guard let next = streams.first(where: { $0.playable }), let url = next.url else {
             errorText = "Tập tiếp theo chưa có nguồn phát trực tiếp."
@@ -334,22 +383,21 @@ final class PlayerModel: ObservableObject {
         await loadSubtitles()
     }
     func saveProgress() {
-        guard let store, let item, let player,
-              let dur = player.currentItem?.duration.seconds,
-              dur.isFinite, dur > 0 else { return }
+        guard let store, let item, duration > 0, position > 0 else { return }
         let progress: [String: Any] = [
             "item_id": playID, "kind": item.type,
             "name": episode.map { "\(item.name) — \($0.label)" } ?? item.name,
             "poster": item.poster ?? "",
-            "position_secs": player.currentTime().seconds, "duration_secs": dur,
+            "position_secs": position, "duration_secs": duration,
             "updated_at": Int64(Date().timeIntervalSince1970)]
         store.applyLibrary(action: "save_progress", extra: ["progress": progress])
     }
     func stop() {
         saveProgress()
-        if let observer, let player { player.removeTimeObserver(observer) }
+        if let observer, let avPlayer { avPlayer.removeTimeObserver(observer) }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
-        player?.pause()
+        avPlayer?.pause()
+        mpv.shutdown()
     }
 }
 
@@ -360,19 +408,26 @@ struct PlayerView: View {
     let episode: Episode?
     let streamURL: String
     @StateObject var model = PlayerModel()
+    @State var scrubbing = false
+    @State var scrubValue: Double = 0
+    func timeText(_ s: Double) -> String {
+        guard s.isFinite, s >= 0 else { return "0:00" }
+        let t = Int(s); return String(format: "%d:%02d", t / 60, t % 60)
+    }
     var body: some View {
         ZStack(alignment: .bottom) {
-            if let player = model.player {
+            Color.black.ignoresSafeArea()
+            if model.useFallback, let player = model.avPlayer {
                 VideoPlayer(player: player).ignoresSafeArea(edges: .horizontal)
             } else {
-                ProgressView("Đang chuẩn bị phát…")
+                MPVPlayerView(controller: model.mpv).ignoresSafeArea(edges: .horizontal)
             }
             if !model.errorText.isEmpty {
                 Text(model.errorText)
                     .font(.subheadline).foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .padding(12).background(.red.opacity(0.8)).cornerRadius(10)
-                    .padding(.bottom, 110).padding(.horizontal)
+                    .padding(.bottom, 150).padding(.horizontal)
             }
             if !model.currentText.isEmpty {
                 Text(model.currentText)
@@ -380,8 +435,37 @@ struct PlayerView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(.black.opacity(0.65)).cornerRadius(8)
-                    .padding(.bottom, 64).padding(.horizontal)
+                    .padding(.bottom, 96).padding(.horizontal)
             }
+            VStack(spacing: 6) {
+                HStack(spacing: 16) {
+                    Button { model.seek(to: max(0, model.position - 10)) } label: {
+                        Image(systemName: "gobackward.10").font(.title2)
+                    }
+                    Button { model.togglePause() } label: {
+                        Image(systemName: model.paused ? "play.fill" : "pause.fill").font(.title)
+                    }
+                    Button { model.seek(to: model.position + 10) } label: {
+                        Image(systemName: "goforward.10").font(.title2)
+                    }
+                    Text("\(timeText(scrubbing ? scrubValue : model.position)) / \(timeText(model.duration))")
+                        .font(.caption.monospacedDigit())
+                    Spacer()
+                    Text(model.useFallback ? "iOS" : "MPV").font(.caption.bold())
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(.purple.opacity(0.7)).cornerRadius(6)
+                }.foregroundStyle(.white)
+                Slider(value: Binding(
+                    get: { scrubbing ? scrubValue : model.position },
+                    set: { scrubValue = $0 }),
+                    in: 0...max(model.duration, 1),
+                    onEditingChanged: { editing in
+                        scrubbing = editing
+                        if !editing { model.seek(to: scrubValue) }
+                    }).tint(.purple)
+            }
+            .padding(.horizontal).padding(.vertical, 10)
+            .background(.black.opacity(0.55))
         }
         .navigationTitle(model.episode?.label ?? episode?.label ?? item.name)
         .navigationBarTitleDisplayMode(.inline)
